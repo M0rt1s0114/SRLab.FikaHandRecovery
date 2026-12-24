@@ -1,8 +1,19 @@
-.vs/
+# Build output
 bin/
 obj/
 dist/
-backups/
+*.nupkg
+artifacts/
+
+# Local references and editor state
+refs/
+.vs/
+.idea/
 *.user
 *.suo
+
+# Local diagnostics and backups
+backups/
 *.log
+.DS_Store
+Thumbs.db

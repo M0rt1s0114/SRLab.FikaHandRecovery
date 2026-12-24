@@ -1,63 +1,82 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
-using Comfort.Common;
+using System.Threading;
 using EFT;
-using EFT.InventoryLogic;
 using Fika.Core.Main.Players;
+using Fika.Core.Main.Utils;
 using Fika.Core.Networking;
 using Fika.Core.Networking.LiteNetLib;
-using Fika.Core.Networking.Packets.FirearmController;
-using Fika.Core.Networking.Packets.Player.Common;
-using HarmonyLib;
 
 namespace SRLab.HandRecovery;
 
 internal static class HandRecoveryNetwork
 {
-    private const uint CallbackMarker = 0x80000000u;
-    private const string AckTokenPrefix = "SRLAB_HR_ACK";
-    private const string HostNetIdFieldName = "_netId";
+    private const long HostRequestIntervalMs = 1000;
 
-    private static readonly object Sync = new();
-    private static readonly Dictionary<uint, HandRecoveryResult> Responses = [];
-    private static readonly Dictionary<int, HashSet<InventoryOperationHandler>> HostOperations = [];
-    private static uint _nextRequestId = CallbackMarker;
+    private static readonly Lock Sync = new();
+    private static readonly Dictionary<int, HandRecoveryResult> Responses = [];
+    private static readonly HashSet<int> PendingRequests = [];
+    private static readonly Dictionary<int, long> HostLastRequestAt = [];
+    private static int _nextRequestId;
 
-    internal static uint SendRequest(LocalPlayer player)
+    internal static void BeginSession() => ResetSession();
+
+    internal static void EndSession() => ResetSession();
+
+    private static void ResetSession()
     {
-        if (player is not FikaPlayer fikaPlayer)
+        lock (Sync)
+        {
+            Responses.Clear();
+            PendingRequests.Clear();
+            HostLastRequestAt.Clear();
+        }
+    }
+
+    internal static int SendRequest(LocalPlayer player)
+    {
+        if (player is not FikaPlayer fikaPlayer || !FikaBackendUtils.IsClient)
         {
             return 0;
         }
 
-        var requestId = ++_nextRequestId;
-        var packet = new ProceedRequestPacket
+        var manager = FikaGlobals.NetworkManager;
+        if (manager == null)
         {
-            NetId = fikaPlayer.NetId,
-            CallbackId = requestId,
-            ProceedType = EProceedType.EmptyHands
+            HandRecoveryPlugin.PluginLog.LogWarning(
+                "Could not send host hand-recovery request: Fika network manager is unavailable.");
+            return 0;
+        }
+
+        var requestId = Interlocked.Increment(ref _nextRequestId);
+        lock (Sync)
+        {
+            PendingRequests.Add(requestId);
+        }
+
+        var packet = new HandRecoveryRequestPacket
+        {
+            RequestId = requestId,
+            NetId = fikaPlayer.NetId
         };
 
         try
         {
-            fikaPlayer.PacketSender.NetworkManager.SendData(
-                ref packet,
-                DeliveryMethod.ReliableOrdered,
-                broadcast: true);
-            HandRecoveryPlugin.Log.LogInfo(
+            manager.SendData(ref packet, DeliveryMethod.ReliableOrdered, broadcast: false);
+            HandRecoveryPlugin.PluginLog.LogInfo(
                 $"[HandRecovery] Host resync requested id={requestId} netId={fikaPlayer.NetId}.");
             return requestId;
         }
         catch (Exception exception)
         {
-            HandRecoveryPlugin.Log.LogWarning(
+            DiscardResponse(requestId);
+            HandRecoveryPlugin.PluginLog.LogWarning(
                 "Could not send host hand-recovery request: " + exception.Message);
             return 0;
         }
     }
 
-    internal static bool TryConsumeResponse(uint requestId, out HandRecoveryResult response)
+    internal static bool TryConsumeResponse(int requestId, out HandRecoveryResult response)
     {
         response = null;
         lock (Sync)
@@ -68,209 +87,134 @@ internal static class HandRecoveryNetwork
             }
 
             Responses.Remove(requestId);
+            PendingRequests.Remove(requestId);
             return true;
         }
     }
 
-    internal static void DiscardResponse(uint requestId)
+    internal static void DiscardResponse(int requestId)
     {
         lock (Sync)
         {
             Responses.Remove(requestId);
+            PendingRequests.Remove(requestId);
         }
     }
 
-    internal static bool IsRecoveryCallback(uint callbackId)
+    internal static void OnClientResponse(HandRecoveryResponsePacket packet)
     {
-        return callbackId >= CallbackMarker;
-    }
-
-    internal static void OnClientResponse(ProceedResponsePacket packet)
-    {
-        var result = ParseResponse(packet);
+        HandRecoveryResult result;
         lock (Sync)
         {
-            Responses[packet.CallbackId] = result;
-        }
-    }
-
-    internal static void OnServerRequest(ProceedRequestPacket packet, NetPeer peer)
-    {
-        var server = Singleton<FikaServer>.Instance;
-        var response = new ProceedResponsePacket
-        {
-            CallbackId = packet.CallbackId
-        };
-
-        if (server?.CoopHandler?.Players == null
-            || !server.CoopHandler.Players.TryGetValue(packet.NetId, out var player)
-            || player is not FikaPlayer fikaPlayer
-            || fikaPlayer.NetId != packet.NetId)
-        {
-            response.Error = BuildAckToken(
-                HandRecoveryResult.StatusRejected,
-                0,
-                "Player/NetId validation failed.");
-            server?.SendDataToPeer(ref response, DeliveryMethod.ReliableOrdered, peer);
-            return;
-        }
-
-        var detached = DetachHostOperations(packet.NetId);
-        var clearedEvents = ClearHostInventoryEvents(fikaPlayer);
-        response.Error = BuildAckToken(
-            HandRecoveryResult.StatusOk,
-            detached,
-            string.Empty);
-        server.SendDataToPeer(ref response, DeliveryMethod.ReliableOrdered, peer);
-        HandRecoveryPlugin.Log.LogWarning(
-            $"[HandRecovery] Host cleared {clearedEvents} active inventory event(s) "
-            + $"and detached {detached} tracked operation(s) for netId={packet.NetId}.");
-    }
-
-    internal static void TrackHostOperation(InventoryOperationHandler handler)
-    {
-        var netId = Traverse.Create(handler).Field<int>(HostNetIdFieldName).Value;
-        if (netId == 0)
-        {
-            return;
-        }
-
-        lock (Sync)
-        {
-            if (!HostOperations.TryGetValue(netId, out var handlers))
+            if (!PendingRequests.Remove(packet.RequestId))
             {
-                handlers = [];
-                HostOperations[netId] = handlers;
+                result = null;
             }
-
-            handlers.Add(handler);
-        }
-    }
-
-    internal static void UntrackHostOperation(InventoryOperationHandler handler)
-    {
-        var netId = Traverse.Create(handler).Field<int>(HostNetIdFieldName).Value;
-        if (netId == 0)
-        {
-            return;
-        }
-
-        lock (Sync)
-        {
-            if (HostOperations.TryGetValue(netId, out var handlers))
+            else
             {
-                handlers.Remove(handler);
-                if (handlers.Count == 0)
+                result = new HandRecoveryResult
                 {
-                    HostOperations.Remove(netId);
-                }
+                    Status = packet.Status,
+                    Error = packet.Error ?? string.Empty
+                };
+                Responses[packet.RequestId] = result;
             }
         }
+
+        if (result == null)
+        {
+            HandRecoveryPlugin.PluginLog.LogWarning(
+                $"[HandRecovery] Ignored unexpected or already completed response id={packet.RequestId}.");
+        }
     }
 
-    private static HandRecoveryResult ParseResponse(ProceedResponsePacket packet)
+    internal static void OnUnexpectedResponse(HandRecoveryResponsePacket packet)
     {
-        if (string.IsNullOrWhiteSpace(packet.Error))
-        {
-            return new HandRecoveryResult
-            {
-                Status = HandRecoveryResult.StatusRejected,
-                Error = "Host plugin was not detected in the response."
-            };
-        }
+        HandRecoveryPlugin.PluginLog.LogWarning(
+            $"[HandRecovery] Host ignored an unexpected recovery response id={packet.RequestId}.");
+    }
 
-        var parts = packet.Error.Split(['|'], 4);
-        if (parts.Length != 4
-            || !string.Equals(parts[0], AckTokenPrefix, StringComparison.Ordinal)
-            || !byte.TryParse(
-                parts[1],
-                NumberStyles.None,
-                CultureInfo.InvariantCulture,
-                out var status)
-            || !int.TryParse(
-                parts[2],
-                NumberStyles.None,
-                CultureInfo.InvariantCulture,
-                out var detached))
-        {
-            return new HandRecoveryResult
-            {
-                Status = HandRecoveryResult.StatusRejected,
-                Error = packet.Error
-            };
-        }
+    internal static void OnUnexpectedRequest(HandRecoveryRequestPacket packet)
+    {
+        HandRecoveryPlugin.PluginLog.LogWarning(
+            $"[HandRecovery] Client ignored an unexpected recovery request id={packet.RequestId}.");
+    }
 
-        return new HandRecoveryResult
+    internal static void OnServerRequest(HandRecoveryRequestPacket packet, NetPeer peer)
+    {
+        var manager = FikaGlobals.NetworkManager;
+        var response = new HandRecoveryResponsePacket
         {
-            Status = status,
-            DetachedOperations = detached,
-            Error = parts[3]
+            RequestId = packet.RequestId,
+            Status = HandRecoveryStatus.Rejected
         };
+
+        if (manager?.CoopHandler?.Players == null
+            || !manager.CoopHandler.Players.TryGetValue(packet.NetId, out var player)
+            || player is not FikaPlayer fikaPlayer
+            || fikaPlayer.NetId != packet.NetId
+            || peer?.Player == null
+            || peer.Player.NetId != fikaPlayer.NetId)
+        {
+            response.Error = "Sender identity validation failed.";
+            SendResponse(manager, ref response, peer);
+            return;
+        }
+
+        if (!TryBeginHostRequest(packet.NetId))
+        {
+            response.Error = "Recovery requests are rate limited.";
+            SendResponse(manager, ref response, peer);
+            return;
+        }
+
+        var clearedEvents = InventoryCleanup.ClearAndStopProcesses(
+            fikaPlayer.InventoryController,
+            "Host recovery");
+        response.Status = HandRecoveryStatus.Ok;
+        response.Error = string.Empty;
+        SendResponse(manager, ref response, peer);
+        HandRecoveryPlugin.PluginLog.LogWarning(
+            $"[HandRecovery] Host cleared {clearedEvents} active inventory event(s) "
+            + $"for netId={packet.NetId}.");
     }
 
-    private static string BuildAckToken(byte status, int detached, string error)
+    private static bool TryBeginHostRequest(int netId)
     {
-        return $"{AckTokenPrefix}|{status}|{detached}|{error ?? string.Empty}";
-    }
-
-    private static int DetachHostOperations(int netId)
-    {
+        var now = Environment.TickCount64;
         lock (Sync)
         {
-            if (!HostOperations.TryGetValue(netId, out var set) || set.Count == 0)
+            if (HostLastRequestAt.TryGetValue(netId, out var last)
+                && now - last < HostRequestIntervalMs)
             {
-                return 0;
+                return false;
             }
 
-            var count = set.Count;
-            HostOperations.Remove(netId);
-            return count;
+            HostLastRequestAt[netId] = now;
+            return true;
         }
     }
 
-    private static int ClearHostInventoryEvents(FikaPlayer player)
+    private static void SendResponse(
+        IFikaNetworkManager manager,
+        ref HandRecoveryResponsePacket response,
+        NetPeer peer)
     {
-        var inventory = player.InventoryController;
-        if (inventory == null)
+        if (manager == null || peer == null)
         {
-            return 0;
-        }
-
-        var count = inventory.ActiveEvents.Count;
-        if (count == 0)
-        {
-            return 0;
-        }
-
-        var events = new ItemEventArgs[count];
-        inventory.ActiveEvents.CopyTo(events, 0);
-
-        var cleared = 0;
-        foreach (var activeEvent in events)
-        {
-            try
-            {
-                inventory.RemoveActiveEvent(activeEvent);
-                cleared++;
-            }
-            catch (Exception exception)
-            {
-                HandRecoveryPlugin.Log.LogWarning(
-                    "Could not clear a host inventory event during recovery: "
-                    + exception.Message);
-            }
+            HandRecoveryPlugin.PluginLog.LogWarning(
+                $"[HandRecovery] Could not reply to recovery request id={response.RequestId}: network peer is unavailable.");
+            return;
         }
 
         try
         {
-            inventory.StopProcesses();
+            manager.SendDataToPeer(ref response, DeliveryMethod.ReliableOrdered, peer);
         }
         catch (Exception exception)
         {
-            HandRecoveryPlugin.Log.LogWarning(
-                "Host StopProcesses failed during recovery: " + exception.Message);
+            HandRecoveryPlugin.PluginLog.LogWarning(
+                "Could not send host hand-recovery response: " + exception.Message);
         }
-
-        return cleared;
     }
 }
